@@ -1,0 +1,49 @@
+# Datasets (MUST stay outside GitHub)
+DL1_Mahasiswa/
+DL2_Mahasiswa/
+DL3_Mahasiswa/
+UAS_DL_Data/
+data/
+*.zip
+*.parquet
+
+# Model weights & intermediate artifacts (link files >100 MB in code/README.md)
+*.pt
+*.pth
+*.bin
+*.safetensors
+*.ckpt
+*.onnx
+*.npy
+*.npz
+*.joblib
+*.pkl
+outputs/
+
+# PDFs — ignore drafts but ALLOW final laporan.pdf at repo root
+*.pdf
+!/laporan.pdf
+
+# Python & Jupyter
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+.ipynb_checkpoints/
+*.nbconvert.ipynb
+
+# Environment, secrets & OS files
+.env
+.env.local
+*.key
+*.pem
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# Explicitly ensure required submission CSVs at repo root are tracked
+!/atribut.csv
+!/pencarian.csv
+!/rekomendasi.csv
