@@ -36,6 +36,7 @@ env/
 
 # Environment, secrets & OS files
 .env
+.venv/
 .env.local
 *.key
 *.pem
