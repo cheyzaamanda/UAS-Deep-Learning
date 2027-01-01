@@ -26,19 +26,25 @@ def normalize_text(value: object) -> str | None:
 
 
 def resolve_shard_path(data_dir: str | Path, shard_value: str) -> Path:
-    """Ubah nilai kolom `shard` menjadi path file ZIP absolut yang valid."""
+    """
+    Ubah nilai kolom `shard` menjadi path absolut yang valid.
+    Prioritas: file .zip (struktur asli) -> folder hasil ekstraksi (mis. Kaggle).
+    """
     base = Path(data_dir)
     shard_clean = str(shard_value).strip().replace("\\", "/")
+    name = Path(shard_clean).name
+    stem = name[:-4] if name.lower().endswith(".zip") else name
+    rel_no_ext = shard_clean[:-4] if shard_clean.lower().endswith(".zip") else shard_clean
 
-    candidates: list[Path] = []
+    raw_candidates: list[Path] = []
     if shard_clean.lower().endswith(".zip"):
-        candidates.append(base / shard_clean)
-        candidates.append(base / "gambar" / Path(shard_clean).name)
+        raw_candidates.extend([base / shard_clean, base / "gambar" / name])
     else:
-        name = Path(shard_clean).name
-        candidates.append(base / "gambar" / f"{name}.zip")
-        candidates.append(base / f"{shard_clean}.zip")
+        raw_candidates.extend([base / "gambar" / f"{stem}.zip", base / f"{rel_no_ext}.zip"])
 
+    raw_candidates.extend([base / rel_no_ext, base / "gambar" / stem])
+
+    candidates = list(dict.fromkeys(raw_candidates))
     for path in candidates:
         if path.exists():
             return path
@@ -54,7 +60,6 @@ def load_label_maps(label_csv: str | Path) -> dict[str, list[str]]:
     df = pd.read_csv(label_csv, dtype=str, keep_default_na=False)
     cols_lower = {c.strip().lower(): c for c in df.columns}
 
-    # Format 1: wide (kolom category, color, pattern)
     if all(attr in cols_lower for attr in ATTR_COLS):
         label_maps: dict[str, list[str]] = {}
         for attr in ATTR_COLS:
@@ -62,7 +67,6 @@ def load_label_maps(label_csv: str | Path) -> dict[str, list[str]]:
             label_maps[attr] = list(dict.fromkeys(v for v in raw_vals if v is not None))
         return label_maps
 
-    # Format 2: long (2 kolom: nama atribut dan nilai label)
     if len(df.columns) >= 2:
         col_candidates = [
             cols_lower[k]
@@ -114,8 +118,8 @@ def load_label_maps(label_csv: str | Path) -> dict[str, list[str]]:
 
 class DL1Dataset(Dataset):
     """
-    PyTorch Dataset untuk DL1 yang membaca JPEG langsung dari ZIP shard.
-    Setiap worker membuka handle ZipFile sendiri secara lazy (LRU cache).
+    PyTorch Dataset untuk DL1 yang membaca JPEG langsung dari ZIP shard
+    atau dari folder hasil ekstraksi (fallback otomatis).
     """
 
     def __init__(
@@ -141,9 +145,12 @@ class DL1Dataset(Dataset):
 
         self.image_ids: list[str] = [str(x).strip() for x in df["image_id"].tolist()]
         raw_shards = [str(x).strip() for x in df["shard"].tolist()]
-        # Resolve sekali per nilai unik agar cepat
+
         unique_resolved = {s: str(resolve_shard_path(self.data_dir, s)) for s in set(raw_shards)}
         self.shard_paths: list[str] = [unique_resolved[s] for s in raw_shards]
+        self._is_dir_map: dict[str, bool] = {
+            path: Path(path).is_dir() for path in set(unique_resolved.values())
+        }
 
         self.has_labels = not is_test and all(c in df.columns for c in ATTR_COLS)
         self.targets: dict[str, list[int]] = {}
@@ -168,7 +175,6 @@ class DL1Dataset(Dataset):
                         )
                 self.targets[attr] = encoded
 
-        # State lokal per proses/worker (tidak ikut di-pickle)
         self._pid: int = -1
         self._zip_cache: OrderedDict[str, zipfile.ZipFile] = OrderedDict()
 
@@ -198,12 +204,25 @@ class DL1Dataset(Dataset):
         return zf
 
     def _read_image(self, shard_path: str, image_id: str) -> Image.Image:
-        zf = self._get_zip(shard_path)
         member = (
             image_id
             if image_id.lower().endswith((".jpg", ".jpeg"))
             else f"{image_id}.jpg"
         )
+        if self._is_dir_map.get(shard_path, False):
+            folder = Path(shard_path)
+            img_path = folder / member
+            try:
+                with Image.open(img_path) as img:
+                    return img.convert("RGB")
+            except FileNotFoundError:
+                matches = list(folder.rglob(member))
+                if not matches:
+                    raise FileNotFoundError(f"'{member}' tidak ditemukan di folder '{shard_path}'")
+                with Image.open(matches[0]) as img:
+                    return img.convert("RGB")
+
+        zf = self._get_zip(shard_path)
         try:
             raw_bytes = zf.read(member)
         except KeyError:
@@ -237,7 +256,6 @@ class DL1Dataset(Dataset):
 
         item: dict = {
             "image": img,
-            # Hanya untuk pencocokan file, error analysis, & CSV submission (bukan fitur model!)
             "image_id": self.image_ids[idx],
         }
         if self.has_labels:
