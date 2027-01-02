@@ -19,6 +19,7 @@ from eval_dl2 import (
     write_pencarian_csv,
 )
 from labels import load_csr_relevance, save_embs_npz
+from neg_aug import augment_neg_query, parse_train_negations
 from text_model import DL2TextEncoder
 
 
@@ -209,6 +210,8 @@ def main() -> None:
     parser.add_argument("--weight-decay", type=float, default=0.01)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--max-train-queries", type=int, default=0, help="0=penuh 450k, >0 untuk uji cepat")
+    parser.add_argument("--neg-aug-prob", type=float, default=0.0, help="Probabilitas parafrase negasi on-the-fly per epoch")
+    parser.add_argument("--neg-aug-seed", type=int, default=100)
     parser.add_argument("--write-submission", action="store_true")
     parser.add_argument("--submission-path", type=str, default=None)
     args = parser.parse_args()
@@ -275,9 +278,19 @@ def main() -> None:
     # 3. Tokenisasi sekali di awal
     tokenizer = AutoTokenizer.from_pretrained(args.text_model, use_fast=True)
     pad_token_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else 0
-    tr_toks = tokenize_all(tokenizer, q_tr_df["text"].tolist(), args.max_len)
+    tr_texts = q_tr_df["text"].tolist()
+    base_tr_toks = tokenize_all(tokenizer, tr_texts, args.max_len)
+    tr_toks = list(base_tr_toks)
     va_toks = tokenize_all(tokenizer, q_va_df["text"].tolist(), args.max_len)
     te_toks = tokenize_all(tokenizer, q_te_df["text"].tolist(), args.max_len)
+
+    parsed_tr_negs = {}
+    if args.neg_aug_prob > 0.0:
+        parsed_tr_negs = parse_train_negations(tr_texts)
+        print(
+            f"  NegAug aktif (prob={args.neg_aug_prob}): ter-parse "
+            f"{len(parsed_tr_negs):,} / {len(tr_texts):,} kueri train"
+        )
 
     def collate_fn(idxs: list[int]):
         bsz = len(idxs)
@@ -397,6 +410,30 @@ def main() -> None:
 
     # 5. Loop training
     for epoch in range(1, args.epochs + 1):
+        if args.neg_aug_prob > 0.0 and parsed_tr_negs:
+            t_aug = time.time()
+            rng_ep = random.Random(args.neg_aug_seed + epoch)
+            aug_idxs: list[int] = []
+            aug_texts: list[str] = []
+            for q_idx, (m_txt, x_txt) in parsed_tr_negs.items():
+                if rng_ep.random() < args.neg_aug_prob:
+                    aug_idxs.append(q_idx)
+                    aug_texts.append(augment_neg_query(m_txt, x_txt, rng_ep))
+                else:
+                    tr_toks[q_idx] = base_tr_toks[q_idx]
+            if aug_texts:
+                new_toks = tokenize_all(tokenizer, aug_texts, args.max_len)
+                for q_idx, seq in zip(aug_idxs, new_toks):
+                    tr_toks[q_idx] = seq
+                max_seen = max((len(s) for s in new_toks), default=0)
+                print(
+                    f"  [NegAug E{epoch}] {len(aug_idxs):,} kueri di-parafrase "
+                    f"(max_tok={max_seen}, {time.time() - t_aug:.1f}s)"
+                )
+                if epoch == 1:
+                    for sample_t in aug_texts[:3]:
+                        print(f"    contoh: {sample_t}")
+
         model.train()
         running_loss = 0.0
         t_ep = time.time()
@@ -460,6 +497,8 @@ def main() -> None:
         "best_epoch": ckpt["best_epoch"],
         "best_global_step": ckpt["best_global_step"],
         "logit_scale": round(float(model.get_scale().item()), 4),
+        "neg_aug_prob": args.neg_aug_prob,
+        "neg_aug_seed": args.neg_aug_seed,
     }
     (run_dir / "val_eval_summary.json").write_text(json.dumps(full_val, indent=2), encoding="utf-8")
     save_embs_npz(run_dir / "query_validation_embs.npz", "query_ids", q_va_ids, q_va_embs)
