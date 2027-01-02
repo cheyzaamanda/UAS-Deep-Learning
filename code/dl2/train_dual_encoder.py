@@ -20,6 +20,7 @@ from eval_dl2 import (
 )
 from labels import load_csr_relevance, save_embs_npz
 from neg_aug import augment_neg_query, parse_train_negations
+from pos_aug import augment_pos_query
 from text_model import DL2TextEncoder
 
 
@@ -212,6 +213,8 @@ def main() -> None:
     parser.add_argument("--max-train-queries", type=int, default=0, help="0=penuh 450k, >0 untuk uji cepat")
     parser.add_argument("--neg-aug-prob", type=float, default=0.0, help="Probabilitas parafrase negasi on-the-fly per epoch")
     parser.add_argument("--neg-aug-seed", type=int, default=100)
+    parser.add_argument("--pos-aug-prob", type=float, default=0.0, help="Probabilitas parafrase klausa positif on-the-fly per epoch")
+    parser.add_argument("--pos-aug-seed", type=int, default=200)
     parser.add_argument("--write-submission", action="store_true")
     parser.add_argument("--submission-path", type=str, default=None)
     args = parser.parse_args()
@@ -225,7 +228,10 @@ def main() -> None:
     run_dir.mkdir(parents=True, exist_ok=True)
 
     print(f"=== RUN: {args.run_name} | device={device} | loss={args.loss} | model={args.text_model} ===")
-    print(f"    gallery={args.gallery_prefix}_*_{args.gallery_suffix}.npz | bs={args.batch_size} | epochs={args.epochs}")
+    print(
+        f"    gallery={args.gallery_prefix}_*_{args.gallery_suffix}.npz | "
+        f"bs={args.batch_size} | epochs={args.epochs} | neg_aug={args.neg_aug_prob} | pos_aug={args.pos_aug_prob}"
+    )
 
     # 1. Muat gallery embeddings (hasil Tahap 1)
     g_tr_ids_np, g_tr_embs = load_embs_npz(gal_dir / f"{args.gallery_prefix}_train_{args.gallery_suffix}.npz", "product_ids")
@@ -284,12 +290,19 @@ def main() -> None:
     va_toks = tokenize_all(tokenizer, q_va_df["text"].tolist(), args.max_len)
     te_toks = tokenize_all(tokenizer, q_te_df["text"].tolist(), args.max_len)
 
-    parsed_tr_negs = {}
-    if args.neg_aug_prob > 0.0:
+    parsed_tr_negs: dict[int, tuple[str, str]] = {}
+    orig_neg_affixes: dict[int, tuple[str, str]] = {}
+    if args.neg_aug_prob > 0.0 or args.pos_aug_prob > 0.0:
         parsed_tr_negs = parse_train_negations(tr_texts)
+        for q_idx, (m_orig, _) in parsed_tr_negs.items():
+            orig_s = tr_texts[q_idx].strip()
+            if orig_s.endswith(m_orig):
+                orig_neg_affixes[q_idx] = (orig_s[: -len(m_orig)], "")
+            elif orig_s.startswith(m_orig):
+                orig_neg_affixes[q_idx] = ("", orig_s[len(m_orig) :])
         print(
-            f"  NegAug aktif (prob={args.neg_aug_prob}): ter-parse "
-            f"{len(parsed_tr_negs):,} / {len(tr_texts):,} kueri train"
+            f"  Aug parser: ter-parse {len(parsed_tr_negs):,} / {len(tr_texts):,} kueri negasi "
+            f"(affixes={len(orig_neg_affixes):,})"
         )
 
     def collate_fn(idxs: list[int]):
@@ -410,28 +423,56 @@ def main() -> None:
 
     # 5. Loop training
     for epoch in range(1, args.epochs + 1):
-        if args.neg_aug_prob > 0.0 and parsed_tr_negs:
+        if args.neg_aug_prob > 0.0 or args.pos_aug_prob > 0.0:
             t_aug = time.time()
-            rng_ep = random.Random(args.neg_aug_seed + epoch)
+            rng_neg = random.Random(args.neg_aug_seed + epoch)
+            rng_pos = random.Random(args.pos_aug_seed + epoch)
             aug_idxs: list[int] = []
             aug_texts: list[str] = []
-            for q_idx, (m_txt, x_txt) in parsed_tr_negs.items():
-                if rng_ep.random() < args.neg_aug_prob:
+            n_pos_aug = 0
+            n_neg_aug = 0
+            for q_idx in range(len(tr_texts)):
+                if q_idx in parsed_tr_negs:
+                    m_orig, x_txt = parsed_tr_negs[q_idx]
+                    do_pos = (args.pos_aug_prob > 0.0) and (rng_pos.random() < args.pos_aug_prob)
+                    do_neg = (args.neg_aug_prob > 0.0) and (rng_neg.random() < args.neg_aug_prob)
+                    if not do_pos and not do_neg:
+                        tr_toks[q_idx] = base_tr_toks[q_idx]
+                        continue
+                    m_use = augment_pos_query(m_orig, rng_pos) if do_pos else m_orig
+                    if do_pos:
+                        n_pos_aug += 1
+                    if do_neg:
+                        final_t = augment_neg_query(m_use, x_txt, rng_neg)
+                        n_neg_aug += 1
+                    elif q_idx in orig_neg_affixes:
+                        pre, suf = orig_neg_affixes[q_idx]
+                        final_t = f"{pre}{m_use}{suf}"
+                    else:
+                        tr_toks[q_idx] = base_tr_toks[q_idx]
+                        continue
                     aug_idxs.append(q_idx)
-                    aug_texts.append(augment_neg_query(m_txt, x_txt, rng_ep))
+                    aug_texts.append(final_t)
                 else:
-                    tr_toks[q_idx] = base_tr_toks[q_idx]
+                    do_pos = (args.pos_aug_prob > 0.0) and (rng_pos.random() < args.pos_aug_prob)
+                    if not do_pos:
+                        tr_toks[q_idx] = base_tr_toks[q_idx]
+                        continue
+                    aug_idxs.append(q_idx)
+                    aug_texts.append(augment_pos_query(tr_texts[q_idx], rng_pos))
+                    n_pos_aug += 1
+
             if aug_texts:
                 new_toks = tokenize_all(tokenizer, aug_texts, args.max_len)
                 for q_idx, seq in zip(aug_idxs, new_toks):
                     tr_toks[q_idx] = seq
                 max_seen = max((len(s) for s in new_toks), default=0)
                 print(
-                    f"  [NegAug E{epoch}] {len(aug_idxs):,} kueri di-parafrase "
-                    f"(max_tok={max_seen}, {time.time() - t_aug:.1f}s)"
+                    f"  [SymAug E{epoch}] pos_aug={n_pos_aug:,} | neg_aug={n_neg_aug:,} | "
+                    f"re-tok={len(aug_idxs):,} (max_tok={max_seen}, {time.time() - t_aug:.1f}s)"
                 )
                 if epoch == 1:
-                    for sample_t in aug_texts[:3]:
+                    for sample_t in aug_texts[:5]:
                         print(f"    contoh: {sample_t}")
 
         model.train()
@@ -499,6 +540,8 @@ def main() -> None:
         "logit_scale": round(float(model.get_scale().item()), 4),
         "neg_aug_prob": args.neg_aug_prob,
         "neg_aug_seed": args.neg_aug_seed,
+        "pos_aug_prob": args.pos_aug_prob,
+        "pos_aug_seed": args.pos_aug_seed,
     }
     (run_dir / "val_eval_summary.json").write_text(json.dumps(full_val, indent=2), encoding="utf-8")
     save_embs_npz(run_dir / "query_validation_embs.npz", "query_ids", q_va_ids, q_va_embs)
